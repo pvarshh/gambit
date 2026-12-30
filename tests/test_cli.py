@@ -119,4 +119,16 @@ def test_missing_token_is_error(tmp_path, monkeypatch):
     monkeypatch.delenv("GAMBIT_LICHESS_TOKEN", raising=False)
     src = tmp_path / "f.bin"
     src.write_bytes(b"x")
-    assert cli.main(["put", str(src), "--backend", "import"]) == 1
+    assert cli.main(["put", str(src), "--backend", "study"]) == 1
+
+
+def test_import_backend_needs_no_token(tmp_path, monkeypatch, fake_lichess):
+    monkeypatch.delenv("GAMBIT_LICHESS_TOKEN", raising=False)
+    _patch_client(monkeypatch, fake_lichess)
+    src = tmp_path / "f.bin"
+    src.write_bytes(b"anonymous import " * 5)
+    manifest = tmp_path / "f.bin.gambit.json"
+    assert cli.main(["put", str(src), "--backend", "import", "--out", str(manifest)]) == 0
+    out = tmp_path / "back.bin"
+    assert cli.main(["get", str(manifest), "-o", str(out)]) == 0
+    assert out.read_bytes() == src.read_bytes()

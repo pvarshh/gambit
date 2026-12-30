@@ -28,9 +28,9 @@ def _password(args) -> str | None:
     return args.password
 
 
-def _lichess_client(args) -> object:
+def _lichess_client(args, *, require_token: bool = True) -> object:
     token = os.environ.get(TOKEN_ENV)
-    if not token:
+    if require_token and not token:
         raise GambitError(
             f"set {TOKEN_ENV} with a Lichess OAuth token (study:write for --backend study)"
         )
@@ -47,7 +47,7 @@ def _put_with_backend(args, games) -> tuple[str, dict]:
     if name == "local":
         pgn_path = Path(args.pgn_out) if args.pgn_out else Path(str(args.file) + ".gambit.pgn")
         return name, make_backend("local", pgn_path=pgn_path).put(games)
-    client = _lichess_client(args)
+    client = _lichess_client(args, require_token=(name == "study"))
     if name == "import":
         return name, make_backend("import", client=client).put(games)
     if name == "study":
@@ -97,7 +97,7 @@ def _get_games_for_manifest(args, manifest, base_dir: Path):
         if not p.is_absolute():
             p = base_dir / p
         return make_backend("local", pgn_path=p).get(refs)
-    client = _lichess_client(args)
+    client = _lichess_client(args, require_token=(name == "study"))
     if name == "import":
         return make_backend("import", client=client).get(refs)
     if name == "study":
@@ -140,7 +140,7 @@ def cmd_get(args) -> int:
         print(f"recovered {len(payload)} bytes -> {out} (checksums verified against manifest)")
         return 0
     if args.game:
-        client = _lichess_client(args)
+        client = _lichess_client(args, require_token=False)
         games = make_backend("import", client=client).get({"game_ids": [ref]})
     else:
         client = _lichess_client(args)

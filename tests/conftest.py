@@ -41,7 +41,9 @@ class FakeLichess:
             games = pgn.pgn_to_games(text)
             assert len(games) == 1, "one game per /api/import request"
             self.games.extend(games)
-            return httpx.Response(200, json={"id": f"gid{len(self.games):04d}"})
+            gid = f"gid{len(self.games):04d}"
+            # the real endpoint answers 303 with the id in Location
+            return httpx.Response(303, headers={"location": f"/game/{gid}"})
         if path.startswith("/game/export/"):
             gid = path.rsplit("/", 1)[-1]
             idx = int(gid[3:]) - 1

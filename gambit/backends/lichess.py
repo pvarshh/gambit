@@ -69,8 +69,28 @@ class _LichessBackend(Backend):
         return self.client.get(url, params=params)
 
 
+def _game_id_from_response(r: httpx.Response) -> str | None:
+    try:
+        resp = r.json()
+    except Exception:
+        resp = None
+    if isinstance(resp, dict) and resp.get("id"):
+        return str(resp["id"])
+    location = r.headers.get("location")
+    if location:
+        tail = location.rstrip("/").rsplit("/", 1)[-1]
+        if tail:
+            return tail
+    return None
+
+
 class LichessImportBackend(_LichessBackend):
-    """Anonymous storage: POST /api/import, one game per request."""
+    """Anonymous storage: POST /api/import, one game per request.
+
+    The real endpoint answers HTTP 303 with the new game id in a Location
+    header (``/game/<id>``); a JSON body with an ``id`` is also accepted for
+    robustness.
+    """
 
     name = "import"
 
@@ -80,10 +100,12 @@ class LichessImportBackend(_LichessBackend):
             r = self._post("/api/import", {"pgn": games_to_pgn([game])})
             if r.status_code >= 400:
                 raise BackendError(f"lichess /api/import -> HTTP {r.status_code}: {r.text[:200]}")
-            resp = r.json()
-            game_id = resp.get("id") if isinstance(resp, dict) else None
+            game_id = _game_id_from_response(r)
             if not game_id:
-                raise BackendError(f"unexpected /api/import response: {str(resp)[:120]}")
+                raise BackendError(
+                    f"no game id in /api/import response (HTTP {r.status_code}, "
+                    f"Location={r.headers.get('location')!r}, body={r.text[:120]!r})"
+                )
             ids.append(game_id)
         return {"game_ids": ids}
 

@@ -4,6 +4,24 @@
 legal chess games you can keep on Lichess (or as plain PGN you can paste into
 chess.com's analysis board), and decodes them back, byte for byte.
 
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg) ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg) ![storage: lichess.org | chess.com PGN](https://img.shields.io/badge/storage-lichess.org%20%7C%20chess.com%20PGN-green)
+
+![gambit demo](docs/demo.gif)
+
+Watch the full 46s video (with audio) - download it from the
+[v0.1.1 release](https://github.com/pvarshh/gambit/releases/tag/v0.1.1).
+
+## Install
+
+```
+pip install -e .            # core: python-chess + httpx
+pip install -e ".[crypto]"  # adds AES-256-GCM encryption support
+```
+
+Python 3.12+.
+
+## Quickstart
+
 ```
 $ gambit put note.txt --backend import
 stored note.txt (53 bytes) via import
@@ -89,15 +107,6 @@ Honest reading:
 - gambit's moves additionally carry a 13-byte container header (magic,
   version, length); `coded bits/move` is the honest per-move capacity
   including it.
-
-## Install
-
-```
-pip install -e .            # core: python-chess + httpx
-pip install -e ".[crypto]"  # adds AES-256-GCM encryption support
-```
-
-Python 3.12+.
 
 ## Usage
 

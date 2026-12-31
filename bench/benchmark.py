@@ -1,7 +1,7 @@
 """Real benchmarks: gambit vs WintrCat/chessencryption on identical inputs.
 
 Usage: .venv/bin/python bench/benchmark.py [--sizes 1024,10240,102400,1048576]
-       [--wintrcat-dir ~/.capy/work/chessencryption]
+       [--wintrcat-dir ./chessencryption]
 
 Inputs are deterministic pseudo-random bytes (random.Random(1234)), the worst
 case for both tools.  gambit encodes container_pack(file); WintrCat encodes the
@@ -104,7 +104,13 @@ def fmt_row(name: str, size: int, m: dict) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes", default="1024,10240,102400,1048576")
-    ap.add_argument("--wintrcat-dir", default=str(Path.home() / ".capy/work/chessencryption"))
+    ap.add_argument(
+        "--wintrcat-dir",
+        default="./chessencryption",
+        help="path to a WintrCat/chessencryption checkout for baseline rows "
+        "(clone https://github.com/WintrCat/chessencryption); "
+        "gambit-only rows are printed when it is missing",
+    )
     args = ap.parse_args()
     sizes = [int(s) for s in args.sizes.split(",")]
 

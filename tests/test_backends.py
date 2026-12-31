@@ -12,7 +12,7 @@ from gambit.backends.lichess import (
     make_client,
     plan_study_batches,
 )
-from gambit.errors import BackendError
+from gambit.errors import BackendError, GambitError
 
 
 def _fake_client(fake):
@@ -32,6 +32,42 @@ def test_import_put_get_roundtrip(fake_lichess, fake_sleep):
     assert fake_lichess.import_calls == len(games)
     back = be.get(refs)
     assert codec.decode(back) == blob
+
+
+def test_import_partial_survives_abort_and_resume(fake_lichess, fake_sleep):
+    """A sustained 429 mid-store must not orphan the games already imported:
+    the caller saw every id via on_progress, and a resumed run imports only
+    the missing tail."""
+    payload = b"abort and resume " * 120
+    games = codec.encode(_blob(payload))
+    assert len(games) >= 5
+    fake_lichess.rate_limit_after_n = 3
+
+    be = LichessImportBackend(_fake_client(fake_lichess), sleep=fake_sleep)
+    seen: list[list[str]] = []
+    with pytest.raises(BackendError):
+        be.put(games, on_progress=lambda refs: seen.append(list(refs["game_ids"])))
+
+    assert seen, "no progress was reported before the abort"
+    partial = seen[-1]
+    assert len(partial) == 3
+    assert len(fake_lichess.games) == 3  # exactly the reported ids exist on lichess
+
+    fake_lichess.rate_limit_after_n = 0  # the rate limit has lifted; try again
+    resumed = be.put(games, already=partial, on_progress=lambda refs: seen.append(list(refs["game_ids"])))
+    ids = resumed["game_ids"]
+    assert ids[:3] == partial
+    assert len(ids) == len(games)
+    assert len(fake_lichess.games) == len(games)  # no re-import of stored games
+    back = be.get(resumed)
+    assert codec.decode(back) == _blob(payload)
+
+
+def test_import_pace_sleeps_between_requests(fake_lichess, fake_sleep):
+    games = codec.encode(_blob(b"pace me gently " * 30))
+    assert len(games) >= 3
+    refs = LichessImportBackend(_fake_client(fake_lichess), sleep=fake_sleep).put(games, pace=8.0)
+    assert fake_sleep.calls == [8.0] * (len(games) - 1)
 
 
 def test_import_429_backoff_then_success(fake_lichess, fake_sleep):
@@ -75,6 +111,23 @@ def test_study_default_cap_batch_never_exceeds_20(fake_lichess, fake_sleep):
     assert all(n <= 20 for _, n in fake_lichess.study_batches)
     assert all(entry["games"] <= 64 for entry in refs["studies"])
     assert codec.decode(be.get(refs)) == blob
+
+
+def test_study_missing_scope_error(fake_lichess, fake_sleep):
+    """A study:write-only token stores chapters fine, then the .pgn export
+    answers 403 'Missing scope: study:read'; gambit must raise GambitError
+    naming both scopes and the token page, not a bare backend error."""
+    fake_lichess.missing_study_read = True
+    be = LichessStudyBackend(_fake_client(fake_lichess), ["s1"], sleep=fake_sleep)
+    games = codec.encode(_blob(b"scope check payload " * 40))
+    refs = be.put(games)  # study:write alone is enough to store
+    assert refs["studies"]
+
+    with pytest.raises(GambitError) as ei:
+        be.get(refs)
+    msg = str(ei.value)
+    assert "study:read" in msg and "study:write" in msg
+    assert "https://lichess.org/account/oauth/token" in msg
 
 
 def test_study_creates_chained_studies(fake_lichess, fake_sleep):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import math
 import os
@@ -42,17 +43,62 @@ def _study_pool(args) -> list[str]:
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
-def _put_with_backend(args, games) -> tuple[str, dict]:
+def _put_with_backend(args, games, *, on_progress=None, already=None) -> tuple[str, dict]:
     name = args.backend
     if name == "local":
         pgn_path = Path(args.pgn_out) if args.pgn_out else Path(str(args.file) + ".gambit.pgn")
-        return name, make_backend("local", pgn_path=pgn_path).put(games)
+        return name, make_backend("local", pgn_path=pgn_path).put(games, on_progress=on_progress)
     client = _lichess_client(args, require_token=(name == "study"))
     if name == "import":
-        return name, make_backend("import", client=client).put(games)
+        return name, make_backend("import", client=client).put(
+            games, already=already, on_progress=on_progress, pace=args.pace
+        )
     if name == "study":
-        return name, make_backend("study", client=client, study_ids=_study_pool(args)).put(games)
+        return name, make_backend("study", client=client, study_ids=_study_pool(args)).put(
+            games, on_progress=on_progress, pace=args.pace
+        )
     raise GambitError(f"unknown backend {name!r}")
+
+
+def _resume_ids(manifest: dict) -> list[str]:
+    """Game ids already imported under a matching partial manifest, so a re-run
+    skips them.  Resuming is safe only for unencrypted import stores: the
+    container bytes must be identical for the stored games to line up."""
+    ids = manifest.get("refs", {}).get("game_ids") or []
+    games = manifest.get("games", 0)
+    if games and len(ids) >= games:
+        return []  # complete store: nothing to resume
+    if ids:
+        print(f"resuming: {len(ids)} of {manifest['games']} games already imported")
+    return list(ids)
+
+
+def _load_partial_manifest(out: Path, args, *, source_sha: str, payload_len: int, encrypted: bool) -> tuple[dict | None, list[str]]:
+    """A previous partial manifest for the SAME unencrypted import store."""
+    if not out.exists() or args.backend != "import" or encrypted:
+        return None, []
+    try:
+        old = json.loads(out.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, []
+    if not isinstance(old, dict) or old.get("tool") != "gambit" or old.get("backend") != "import":
+        return None, []
+    src = old.get("source", {})
+    if src.get("sha256") != source_sha or src.get("size") != payload_len:
+        done = len(old.get("refs", {}).get("game_ids") or [])
+        if done and done < old.get("games", 0):
+            raise ManifestError(
+                f"{out} is an incomplete store of a different file; "
+                "move or delete it before putting new content"
+            )
+        return None, []
+    if old.get("encrypted"):
+        raise ManifestError(
+            "this store is encrypted and partially imported; encryption uses a "
+            "fresh key each run, so resume would corrupt it - delete the manifest "
+            "and PGN and start over"
+        )
+    return old, _resume_ids(old)
 
 
 def cmd_put(args) -> int:
@@ -61,18 +107,22 @@ def cmd_put(args) -> int:
     password = _password(args)
     chunk_size = args.chunk_size
     if password is not None:
-        stored = container.encrypt_payload(payload, password, chunk_size)
         encrypted = True
+        stored = container.encrypt_payload(payload, password, chunk_size)
     else:
-        stored = payload
         encrypted = False
+        stored = payload
     blob = container.container_pack(stored)
     stats: dict = {}
     games = codec.encode(blob, stats=stats)
-    backend_name, refs = _put_with_backend(args, games)
+    out = Path(args.out) if args.out else Path(str(src) + ".gambit.json")
+    source_sha = hashlib.sha256(payload).hexdigest()
+    _old, already = _load_partial_manifest(
+        out, args, source_sha=source_sha, payload_len=len(payload), encrypted=encrypted
+    )
     manifest = container.build_manifest(
-        backend=backend_name,
-        refs=refs,
+        backend=args.backend,
+        refs={"game_ids": list(already)} if already else {},
         source_name=src.name,
         payload=payload,
         encrypted=encrypted,
@@ -80,7 +130,15 @@ def cmd_put(args) -> int:
         chunk_size=chunk_size,
         stats=stats,
     )
-    out = Path(args.out) if args.out else Path(str(src) + ".gambit.json")
+
+    def _sink(partial_refs: dict) -> None:
+        manifest["refs"] = partial_refs
+        out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    if already:
+        _sink({"game_ids": list(already)})
+    backend_name, refs = _put_with_backend(args, games, on_progress=_sink, already=already)
+    manifest["refs"] = refs
     out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"stored {src} ({len(payload)} bytes) via {backend_name}")
     print(f"  {stats['games']} games, {stats['moves']} moves, "
@@ -126,6 +184,14 @@ def cmd_get(args) -> int:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         if manifest.get("tool") != "gambit":
             raise ManifestError(f"{ref} is not a gambit manifest")
+        if manifest.get("backend") == "import":
+            total = manifest.get("games", 0)
+            have = len(manifest.get("refs", {}).get("game_ids") or [])
+            if total and have < total:
+                raise ManifestError(
+                    f"store incomplete: only {have} of {total} games imported; "
+                    "re-run gambit put on the original file to resume"
+                )
         games = _get_games_for_manifest(args, manifest, path.parent)
         blob = codec.decode(games)
         stored = container.container_parse(blob)
@@ -231,6 +297,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="lichess study id(s) to fill first; more studies are created when they fill",
     )
     pp.add_argument("--chunk-size", type=int, default=container.DEFAULT_CHUNK)
+    pp.add_argument(
+        "--pace", type=float, default=0.0, metavar="SECONDS",
+        help="sleep between lichess write requests; use about 8 for stores over "
+             "~100 games to stay under the anonymous rate limit",
+    )
     pp.add_argument("--lichess-base", default=None, help=argparse.SUPPRESS)
     pp.set_defaults(func=cmd_put)
 

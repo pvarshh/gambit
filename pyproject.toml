@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gambit"
-version = "0.1.0"
+version = "0.1.1"
 description = "Store files as legal chess games on Lichess"
 readme = "README.md"
 requires-python = ">=3.12"

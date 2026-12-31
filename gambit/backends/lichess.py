@@ -14,7 +14,7 @@ from collections import deque
 import chess
 import httpx
 
-from ..errors import BackendError
+from ..errors import BackendError, GambitError
 from ..pgn import games_to_pgn, pgn_to_games
 from .base import Backend
 
@@ -68,6 +68,22 @@ class _LichessBackend(Backend):
     def _get(self, url: str, params: dict | None = None) -> httpx.Response:
         return self.client.get(url, params=params)
 
+    def _progress(self, on_progress, refs: dict) -> None:
+        if on_progress is not None:
+            on_progress(refs)
+
+
+def _check_response(r: httpx.Response, what: str) -> None:
+    """Raise on HTTP errors, with a targeted message for missing OAuth scopes."""
+    if r.status_code == 403 and "missing scope" in r.text.lower():
+        raise GambitError(
+            "your Lichess OAuth token is missing a scope this call needs "
+            f"({r.text.strip()[:140]}). Create a new token with BOTH study:read "
+            "and study:write at https://lichess.org/account/oauth/token."
+        )
+    if r.status_code >= 400:
+        raise BackendError(f"lichess {what} -> HTTP {r.status_code}: {r.text[:200]}")
+
 
 def _game_id_from_response(r: httpx.Response) -> str | None:
     try:
@@ -89,17 +105,35 @@ class LichessImportBackend(_LichessBackend):
 
     The real endpoint answers HTTP 303 with the new game id in a Location
     header (``/game/<id>``); a JSON body with an ``id`` is also accepted for
-    robustness.
+    robustness.  Every successful import is reported through ``on_progress``
+    with the ids recorded so far, so the caller can persist the manifest
+    incrementally; a re-run passes those ids as ``already`` and imports only
+    the missing tail (game order is the manifest order, so ids resume as a
+    prefix).
     """
 
     name = "import"
 
-    def put(self, games: list[list[chess.Move]]) -> dict:
-        ids: list[str] = []
-        for game in games:
+    def put(
+        self,
+        games: list[list[chess.Move]],
+        *,
+        already: list[str] | None = None,
+        on_progress=None,
+        pace: float = 0.0,
+    ) -> dict:
+        ids = [str(g) for g in (already or [])]
+        if len(ids) > len(games):
+            raise BackendError(
+                f"manifest holds {len(ids)} game ids but the container has "
+                f"{len(games)} games; refusing to resume a mismatched store"
+            )
+        rest = games[len(ids):]
+        for j, game in enumerate(rest):
+            if j and pace:
+                self.sleep(pace)
             r = self._post("/api/import", {"pgn": games_to_pgn([game])})
-            if r.status_code >= 400:
-                raise BackendError(f"lichess /api/import -> HTTP {r.status_code}: {r.text[:200]}")
+            _check_response(r, "/api/import")
             game_id = _game_id_from_response(r)
             if not game_id:
                 raise BackendError(
@@ -107,16 +141,16 @@ class LichessImportBackend(_LichessBackend):
                     f"Location={r.headers.get('location')!r}, body={r.text[:120]!r})"
                 )
             ids.append(game_id)
+            self._progress(on_progress, {"game_ids": list(ids)})
+        if not rest and ids:
+            self._progress(on_progress, {"game_ids": list(ids)})
         return {"game_ids": ids}
 
     def get(self, refs: dict) -> list[list[chess.Move]]:
         out: list[list[chess.Move]] = []
         for game_id in refs["game_ids"]:
             r = self._get(f"/game/export/{game_id}", params={"moves": "true", "tags": "true"})
-            if r.status_code >= 400:
-                raise BackendError(
-                    f"lichess /game/export/{game_id} -> HTTP {r.status_code}: {r.text[:200]}"
-                )
+            _check_response(r, f"/game/export/{game_id}")
             out.extend(pgn_to_games(r.text))
         return out
 
@@ -168,16 +202,19 @@ class LichessStudyBackend(_LichessBackend):
                 "chat": "nobody",
             },
         )
-        if r.status_code >= 400:
-            raise BackendError(
-                f"lichess study creation failed (HTTP {r.status_code}): {r.text[:200]}"
-            )
+        _check_response(r, "study creation")
         sid = r.json().get("id")
         if not sid:
             raise BackendError(f"unexpected study creation response: {str(r.json())[:120]}")
         return sid
 
-    def put(self, games: list[list[chess.Move]]) -> dict:
+    def put(
+        self,
+        games: list,
+        *,
+        on_progress=None,
+        pace: float = 0.0,
+    ) -> dict:
         pool = deque(self.study_ids)
         refs: dict = {"studies": []}
         created_count = 0
@@ -197,6 +234,8 @@ class LichessStudyBackend(_LichessBackend):
             rolled = False
             while i < len(games) and stored < self.max_chapters - used:
                 take = min(self.batch, self.max_chapters - used - stored, len(games) - i)
+                if pace:
+                    self.sleep(pace)
                 r = self._post(
                     f"/api/study/{study_id}/import-pgn",
                     {"pgn": games_to_pgn(games[i:i + take])},
@@ -211,12 +250,16 @@ class LichessStudyBackend(_LichessBackend):
                         )
                     break
                 if r.status_code >= 400:
-                    raise BackendError(
-                        f"lichess study import -> HTTP {r.status_code}: {r.text[:200]}"
-                    )
+                    _check_response(r, "study import")
                 hard_fails = 0
                 stored += _study_count(r.json(), take)
                 i += take
+                self._progress(
+                    on_progress,
+                    {"studies": refs["studies"] + [
+                        {"study_id": study_id, "games": stored, "created": created}
+                    ]},
+                )
             if stored == 0 and not rolled:
                 raise BackendError(
                     f"study {study_id} accepted no games (chapter cap already used)"
@@ -224,6 +267,7 @@ class LichessStudyBackend(_LichessBackend):
             refs["studies"].append(
                 {"study_id": study_id, "games": stored, "created": created}
             )
+            self._progress(on_progress, {"studies": list(refs["studies"])})
         return refs
 
     def get(self, refs: dict) -> list[list[chess.Move]]:
@@ -231,10 +275,7 @@ class LichessStudyBackend(_LichessBackend):
         for entry in refs["studies"]:
             study_id = entry["study_id"] if isinstance(entry, dict) else entry
             r = self._get(f"/api/study/{study_id}.pgn")
-            if r.status_code >= 400:
-                raise BackendError(
-                    f"lichess /api/study/{study_id}.pgn -> HTTP {r.status_code}: {r.text[:200]}"
-                )
+            _check_response(r, f"/api/study/{study_id}.pgn")
             out.extend(pgn_to_games(r.text))
         return out
 

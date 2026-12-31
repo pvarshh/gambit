@@ -114,14 +114,20 @@ Backends:
 - `local` (default) - writes one `.pgn` file next to the manifest. Offline.
 - `import` - anonymous `POST /api/import`, one game per request, exponential
   backoff on 429. No account needed; game ids go in the manifest. This is the
-  no-account path.
+  no-account path. The manifest is rewritten after *every* imported game, so a
+  mid-store crash or rate-limit abort leaves the ids recorded; a re-run with
+  the same command resumes (already-imported ids are skipped, nothing is
+  re-posted). `--pace SECONDS` sleeps between imports - use about 8 for stores
+  over ~100 games to stay under the anonymous rate limit.
 - `study` - one chapter per game inside a Lichess study; batches of up to 20
   games per `POST /api/study/{id}/import-pgn`; when a study reaches the
   64-chapter cap, chains to the next study (your `--study ID[,ID...]` pool
   first, then fresh studies via `POST /api/study` - Lichess allows at most 30
   new studies per day, so big stores want a pre-made pool). Reads back with
   one `GET /api/study/{id}.pgn` per study. Needs `GAMBIT_LICHESS_TOKEN` with
-  `study:write`.
+  **both** `study:write` and `study:read` - write stores the chapters, but the
+  read-back export is refused with `Missing scope: study:read` otherwise
+  (gambit detects that 403 and tells you exactly what to do).
 
 `gambit estimate FILE` runs the codec in memory and prints predicted games,
 moves, bits/move and the HTTP request count per backend.

@@ -26,6 +26,10 @@ class FakeLichess:
         self.studies: dict[str, list] = {}
         self.created_studies: list[dict] = []
         self.rate_limit_first_n = 0
+        # after N successful imports every further import gets HTTP 429
+        self.rate_limit_after_n = 0
+        # study .pgn reads answer 403 Missing scope (study:read-less token)
+        self.missing_study_read = False
         self.import_calls = 0
         self.study_batches: list[tuple[str, int]] = []
 
@@ -36,6 +40,8 @@ class FakeLichess:
         if path == "/api/import":
             self.import_calls += 1
             if self.import_calls <= self.rate_limit_first_n:
+                return httpx.Response(429, json={"error": "rate limit"})
+            if self.rate_limit_after_n and self.import_calls > self.rate_limit_after_n:
                 return httpx.Response(429, json={"error": "rate limit"})
             text = urllib.parse.parse_qs(request.content.decode())["pgn"][0]
             games = pgn.pgn_to_games(text)
@@ -64,6 +70,8 @@ class FakeLichess:
                 200, json={"chapters": [{"id": f"{sid}-{i}"} for i in range(len(games))]}
             )
         if path.startswith("/api/study/") and path.endswith(".pgn"):
+            if self.missing_study_read:
+                return httpx.Response(403, json={"error": "Missing scope: study:read"})
             sid = path.split("/")[3].rsplit(".", 1)[0]
             return httpx.Response(200, text=pgn.games_to_pgn(self.studies.get(sid, [])))
         return httpx.Response(404, text="no route")
